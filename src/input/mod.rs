@@ -1096,6 +1096,65 @@ impl State {
                     );
                 }
 
+                // Detect left-click press/release on the Dock for jelly-squish & seamless Dock-open morph
+                if button == 0x110 {
+                    match event.state() {
+                        ButtonState::Pressed => {
+                            let output = seat.active_output();
+                            let local_pos = seat
+                                .get_pointer()
+                                .unwrap()
+                                .current_location()
+                                .as_global()
+                                .to_local(&output);
+                            let out_size = output.geometry().size;
+                            let map = smithay::desktop::layer_map_for_output(&output);
+                            let hit_dock = map.layers().find_map(|layer| {
+                                let geo = map.layer_geometry(layer)?.as_local();
+                                let pt = smithay::utils::Point::from((
+                                    local_pos.x.round() as i32,
+                                    local_pos.y.round() as i32,
+                                ));
+                                let is_dock = geo.loc.y > out_size.h - 140
+                                    && geo.size.w >= 180
+                                    && geo.size.h >= 40
+                                    && geo.size.h <= 110;
+                                if is_dock && geo.contains(pt) {
+                                    Some((geo, pt))
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some((geo, pt)) = hit_dock {
+                                let icon_size = if geo.size.w >= geo.size.h {
+                                    (geo.size.h - 10).clamp(40, 64)
+                                } else {
+                                    (geo.size.w - 10).clamp(40, 64)
+                                };
+                                let half = icon_size / 2;
+                                let cx = if geo.size.w >= geo.size.h {
+                                    pt.x.clamp(geo.loc.x + half + 4, (geo.loc.x + geo.size.w - half - 4).max(geo.loc.x + half))
+                                } else {
+                                    geo.loc.x + geo.size.w / 2
+                                };
+                                let cy = if geo.size.w >= geo.size.h {
+                                    geo.loc.y + geo.size.h / 2
+                                } else {
+                                    pt.y.clamp(geo.loc.y + half + 4, (geo.loc.y + geo.size.h - half - 4).max(geo.loc.y + half))
+                                };
+                                let icon_rect = smithay::utils::Rectangle::new(
+                                    smithay::utils::Point::from((cx - half, cy - half)),
+                                    smithay::utils::Size::from((icon_size, icon_size)),
+                                );
+                                crate::backend::render::animations::spring_minimize::record_dock_press(icon_rect);
+                            }
+                        }
+                        ButtonState::Released => {
+                            crate::backend::render::animations::spring_minimize::record_dock_release();
+                        }
+                    }
+                }
+
                 let ptr = seat.get_pointer().unwrap();
                 if pass_event {
                     ptr.button(

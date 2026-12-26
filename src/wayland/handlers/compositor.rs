@@ -190,7 +190,10 @@ impl CompositorHandler for State {
                     .buffer
                     .as_ref()
                     .and_then(|assignment| match assignment {
-                        BufferAssignment::NewBuffer(buffer) => get_dmabuf(buffer).ok().cloned(),
+                        BufferAssignment::NewBuffer(buffer) => {
+                            crate::backend::render::animations::blur_open::note_surface_new_buffer(surface_data);
+                            get_dmabuf(buffer).ok().cloned()
+                        }
                         _ => None,
                     })
             });
@@ -404,6 +407,8 @@ impl State {
                 if let Some(target) = res {
                     let seat = shell.seats.last_active().clone();
                     std::mem::drop(shell);
+                    // Cancel any stale click-to-focus from a button press that spawned this window
+                    self.common.pending_click_focus = None;
                     Shell::set_focus(self, Some(&target), &seat, None, true);
                     return true;
                 }
@@ -421,6 +426,9 @@ impl State {
             if let Some(target) = shell.map_layer(&layer_surface) {
                 let seat = shell.seats.last_active().clone();
                 std::mem::drop(shell);
+                // Cancel any stale click-to-focus (e.g. Dock button press) so ButtonState::Released
+                // does not immediately steal keyboard focus back and close Launcher / App Library.
+                self.common.pending_click_focus = None;
                 Shell::set_focus(self, Some(&target), &seat, None, false);
             }
             layer_surface.layer_surface().send_configure();

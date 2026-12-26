@@ -1,7 +1,8 @@
 use std::{
     borrow::{Borrow, BorrowMut},
-    sync::LazyLock,
-    time::Duration,
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 
 use smithay::{
@@ -21,10 +22,10 @@ use smithay::{
             utils::draw_render_elements,
         },
     },
-    utils::{Physical, Point, Rectangle, Scale, Size, Transform},
+    utils::{IsAlive, Physical, Point, Rectangle, Scale, Size, Transform},
 };
 
-use crate::{backend::render::element::AsGlowRenderer, shell::CosmicMappedRenderElement};
+use crate::{backend::render::element::AsGlowRenderer, shell::{CosmicMapped, CosmicMappedRenderElement, CosmicSurface}};
 
 pub static WINDOW_BLUR_DOWN_SHADER: &str = include_str!("../shaders/window_blur_down.frag");
 pub static WINDOW_BLUR_UP_SHADER: &str = include_str!("../shaders/window_blur_up.frag");
@@ -457,4 +458,333 @@ where
         center_phys,
         Scale::from(scale),
     ))
+}
+
+/// Apply dual-kawase blur to an existing offscreen GlesTexture (used for Dock-launch -> Open handoff)
+pub fn blur_gles_texture(
+    gles: &mut GlesRenderer,
+    tex_sharp: GlesTexture,
+    tex_size_phys: Size<i32, Physical>,
+    blur_norm: f32,
+    output_scale: f64,
+) -> GlesTexture {
+    let cfg = *OPEN_ANIM_CONFIG;
+    let blur_mix = smoothstep(0.0, 0.26, blur_norm);
+    if blur_mix <= 0.002 || tex_size_phys.w <= 0 || tex_size_phys.h <= 0 {
+        return tex_sharp;
+    }
+    let Some(shaders) = gles
+        .egl_context()
+        .user_data()
+        .get::<WindowBlurShaders>()
+        .cloned()
+    else {
+        return tex_sharp;
+    };
+    let offset = (blur_norm * cfg.max_blur_offset) as f64 * output_scale.max(1.0);
+    let tex_size_buf = tex_size_phys.to_logical(1).to_buffer(1, Transform::Normal);
+    let full_rect = Rectangle::from_size(tex_size_phys);
+
+    let (Ok(mut ping), Ok(mut pong)) = (
+        gles.create_buffer(Fourcc::Abgr8888, tex_size_buf),
+        gles.create_buffer(Fourcc::Abgr8888, tex_size_buf),
+    ) else {
+        return tex_sharp;
+    };
+    let Ok(result_in_ping) = run_alpha_dual_kawase(
+        gles,
+        &shaders,
+        &tex_sharp,
+        &mut ping,
+        &mut pong,
+        offset.max(0.25),
+        cfg.passes,
+    ) else {
+        return tex_sharp;
+    };
+    let (blurred_tex, mut scratch_tex) = if result_in_ping { (ping, pong) } else { (pong, ping) };
+
+    if blur_mix >= 0.998 {
+        blurred_tex
+    } else {
+        // Composite sharp + blurred into scratch_tex without mutating caller's tex_sharp
+        let ok = if let Ok(mut fb) = gles.bind(&mut scratch_tex) {
+            if let Ok(mut frame) = gles.render(&mut fb, tex_size_phys, Transform::Normal) {
+                let _ = frame.clear(Color32F::TRANSPARENT, &[full_rect]);
+                let _ = frame.render_texture_from_to(
+                    &tex_sharp,
+                    Rectangle::from_size(tex_size_buf.to_f64()),
+                    full_rect,
+                    &[full_rect],
+                    &[],
+                    Transform::Normal,
+                    1.0,
+                    None,
+                    &[],
+                );
+                let _ = frame.render_texture_from_to(
+                    &blurred_tex,
+                    Rectangle::from_size(tex_size_buf.to_f64()),
+                    full_rect,
+                    &[full_rect],
+                    &[],
+                    Transform::Normal,
+                    blur_mix,
+                    None,
+                    &[],
+                );
+                frame.finish().is_ok()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if ok { scratch_tex } else { blurred_tex }
+    }
+}
+
+
+// --- Reverse blur_open window close animation ---
+
+struct SurfaceBufferGen(std::sync::atomic::AtomicU64);
+
+pub fn note_surface_new_buffer(states: &smithay::wayland::compositor::SurfaceData) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    states
+        .data_map
+        .insert_if_missing_threadsafe(|| SurfaceBufferGen(AtomicU64::new(0)));
+    if let Some(counter) = states.data_map.get::<SurfaceBufferGen>() {
+        counter.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub fn surface_buffer_gen(surface: &CosmicSurface) -> u64 {
+    use smithay::wayland::seat::WaylandFocus;
+    use std::sync::atomic::Ordering;
+    surface
+        .wl_surface()
+        .map(|wl| {
+            smithay::wayland::compositor::with_states(&wl, |states| {
+                states
+                    .data_map
+                    .get::<SurfaceBufferGen>()
+                    .map(|c| c.0.load(Ordering::Relaxed))
+                    .unwrap_or(0)
+            })
+        })
+        .unwrap_or(0)
+}
+
+struct CachedWindowSnapshot {
+    surface: CosmicSurface,
+    tex_sharp: GlesTexture,
+    win_phys_geo: Rectangle<i32, Physical>,
+    pad: i32,
+    output_scale: f64,
+    commit_gen: u64,
+    captured_at: Instant,
+}
+
+struct ClosingWindowAnim {
+    tex_sharp: GlesTexture,
+    win_phys_geo: Rectangle<i32, Physical>,
+    pad: i32,
+    output_scale: f64,
+    started_at: Instant,
+}
+
+struct CloseAnimState {
+    snapshots: HashMap<usize, CachedWindowSnapshot>,
+    closing: Vec<ClosingWindowAnim>,
+}
+
+static CLOSE_ANIM_STATE: LazyLock<Mutex<CloseAnimState>> = LazyLock::new(|| {
+    Mutex::new(CloseAnimState {
+        snapshots: HashMap::new(),
+        closing: Vec::new(),
+    })
+});
+
+#[inline]
+pub fn window_anim_id(mapped: &CosmicMapped) -> usize {
+    Arc::as_ptr(&mapped.has_played_open_anim) as usize
+}
+
+pub fn should_capture_window_snapshot(
+    id: usize,
+    commit_gen: u64,
+    win_phys_geo: Rectangle<i32, Physical>,
+) -> bool {
+    if win_phys_geo.size.w <= 0 || win_phys_geo.size.h <= 0 {
+        return false;
+    }
+    let Ok(guard) = CLOSE_ANIM_STATE.lock() else {
+        return false;
+    };
+    match guard.snapshots.get(&id) {
+        None => true,
+        Some(snap) => {
+            snap.win_phys_geo != win_phys_geo
+                || (commit_gen != 0
+                    && commit_gen != snap.commit_gen
+                    && snap.captured_at.elapsed() >= Duration::from_millis(250))
+        }
+    }
+}
+
+pub fn capture_window_snapshot<R>(
+    renderer: &mut R,
+    id: usize,
+    surface: CosmicSurface,
+    elements: &[CosmicMappedRenderElement<R>],
+    win_phys_geo: Rectangle<i32, Physical>,
+    pad: i32,
+    output_scale: f64,
+) where
+    R: AsGlowRenderer,
+    R::TextureId: Send + Clone + 'static,
+    CosmicMappedRenderElement<R>: RenderElement<R>,
+{
+    if win_phys_geo.size.w <= 0 || win_phys_geo.size.h <= 0 || elements.is_empty() {
+        return;
+    }
+    let tex_size_phys: Size<i32, Physical> =
+        Size::from((win_phys_geo.size.w + pad * 2, win_phys_geo.size.h + pad * 2));
+    if (tex_size_phys.w as i64) * (tex_size_phys.h as i64) > 8_000_000 {
+        return;
+    }
+    let tex_size_buf = tex_size_phys.to_logical(1).to_buffer(1, Transform::Normal);
+    let full_rect = Rectangle::from_size(tex_size_phys);
+
+    let Ok(mut tex_sharp) =
+        Offscreen::<GlesTexture>::create_buffer(renderer, Fourcc::Abgr8888, tex_size_buf)
+    else {
+        return;
+    };
+    {
+        let Ok(mut fb) = renderer.bind(&mut tex_sharp) else {
+            return;
+        };
+        let Ok(mut frame) = renderer.render(&mut fb, tex_size_phys, Transform::Normal) else {
+            return;
+        };
+        if frame.clear(Color32F::TRANSPARENT, &[full_rect]).is_err() {
+            return;
+        }
+        if draw_render_elements(&mut frame, output_scale, elements, &[full_rect]).is_err() {
+            return;
+        }
+        let _ = frame.finish();
+        std::mem::drop(fb);
+    }
+
+    let commit_gen = surface_buffer_gen(&surface);
+    if let Ok(mut guard) = CLOSE_ANIM_STATE.lock() {
+        guard.snapshots.insert(
+            id,
+            CachedWindowSnapshot {
+                surface,
+                tex_sharp,
+                win_phys_geo,
+                pad,
+                output_scale,
+                commit_gen,
+                captured_at: Instant::now(),
+            },
+        );
+    }
+}
+
+pub fn has_active_close_anim() -> bool {
+    let Ok(guard) = CLOSE_ANIM_STATE.lock() else {
+        return false;
+    };
+    !guard.closing.is_empty() || guard.snapshots.values().any(|s| !s.surface.alive())
+}
+
+pub fn render_closing_windows<R>(
+    renderer: &mut R,
+) -> Vec<RescaleRenderElement<TextureRenderElement<GlesTexture>>>
+where
+    R: AsGlowRenderer,
+    R::TextureId: Send + Clone + 'static,
+{
+    let cfg = *OPEN_ANIM_CONFIG;
+    let close_dur_secs = (cfg.duration.as_secs_f32() * 0.62).clamp(0.28, 0.48);
+
+    let Ok(mut guard) = CLOSE_ANIM_STATE.lock() else {
+        return Vec::new();
+    };
+
+    // Promote destroyed windows only (dragged/minimized windows remain surface.alive() == true)
+    let dead_ids: Vec<usize> = guard
+        .snapshots
+        .iter()
+        .filter(|(_, snap)| !snap.surface.alive())
+        .map(|(id, _)| *id)
+        .collect();
+    for id in dead_ids {
+        if let Some(snap) = guard.snapshots.remove(&id) {
+            guard.closing.push(ClosingWindowAnim {
+                tex_sharp: snap.tex_sharp,
+                win_phys_geo: snap.win_phys_geo,
+                pad: snap.pad,
+                output_scale: snap.output_scale,
+                started_at: Instant::now(),
+            });
+        }
+    }
+
+    guard
+        .closing
+        .retain(|c| c.started_at.elapsed().as_secs_f32() < close_dur_secs);
+
+    let mut out = Vec::with_capacity(guard.closing.len());
+    let gles: &mut GlesRenderer = renderer.glow_renderer_mut().borrow_mut();
+
+    for c in &guard.closing {
+        let u = (c.started_at.elapsed().as_secs_f32() / close_dur_secs).clamp(0.0, 1.0);
+        // Exact reverse of blur_open: crisp 1.0 -> increasingly blurred, shrinking inward & fading out
+        let blur_norm = (1.0 - exp_decay(u, cfg.blur_snap)).clamp(0.0, 1.0);
+        let alpha = exp_decay(u, 3.8).clamp(0.0, 1.0);
+        let scale_ease = (1.0 - exp_decay(u, 4.5)) as f64;
+        let scale = (1.0 - (1.0 - cfg.start_scale) * scale_ease).clamp(0.01, 1.0);
+
+        let tex_size_phys: Size<i32, Physical> = Size::from((
+            c.win_phys_geo.size.w + c.pad * 2,
+            c.win_phys_geo.size.h + c.pad * 2,
+        ));
+        let final_tex = blur_gles_texture(
+            gles,
+            c.tex_sharp.clone(),
+            tex_size_phys,
+            blur_norm,
+            c.output_scale,
+        );
+        let tex_buf = TextureRenderBuffer::from_texture(gles, final_tex, 1, Transform::Normal, None);
+        let loc = Point::<f64, Physical>::from((
+            (c.win_phys_geo.loc.x - c.pad) as f64,
+            (c.win_phys_geo.loc.y - c.pad) as f64,
+        ));
+        let tex_elem = TextureRenderElement::from_texture_render_buffer(
+            loc,
+            &tex_buf,
+            Some(alpha),
+            None,
+            None,
+            Kind::Unspecified,
+        );
+        let center_phys = Point::<i32, Physical>::from((
+            c.win_phys_geo.loc.x + c.win_phys_geo.size.w / 2,
+            c.win_phys_geo.loc.y + c.win_phys_geo.size.h / 2,
+        ));
+        out.push(RescaleRenderElement::from_element(
+            tex_elem,
+            center_phys,
+            Scale::from(scale),
+        ));
+    }
+
+    out
 }

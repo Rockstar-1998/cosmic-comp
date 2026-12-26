@@ -451,6 +451,8 @@ pub fn init_shaders(renderer: &mut GlesRenderer) -> Result<(), GlesError> {
     )?;
     let blur_shaders = BlurShaders::compile(renderer)?;
     let window_blur_shaders = animations::blur_open::WindowBlurShaders::compile(renderer)?;
+    let window_morph_shader = animations::spring_minimize::WindowMorphShader::compile(renderer)?;
+    let dock_squish_shader = animations::spring_minimize::DockSquishShader::compile(renderer)?;
 
     let egl_context = renderer.egl_context();
     egl_context
@@ -470,6 +472,8 @@ pub fn init_shaders(renderer: &mut GlesRenderer) -> Result<(), GlesError> {
         .insert_if_missing(|| ShadowShader(shadow_shader));
     egl_context.user_data().insert_if_missing(|| blur_shaders);
     egl_context.user_data().insert_if_missing(|| window_blur_shaders);
+    egl_context.user_data().insert_if_missing(|| window_morph_shader);
+    egl_context.user_data().insert_if_missing(|| dock_squish_shader);
 
     Ok(())
 }
@@ -839,12 +843,18 @@ where
         )
     };
 
+    let run_popup_anim = matches!(element_filter, ElementFilter::All);
+    if run_popup_anim {
+        animations::popup_dissolve::begin_frame();
+    }
+    let mut dock_overlay_insert_idx: Option<usize> = None;
     render_input_order::<()>(&shell, output, previous, current, element_filter, |stage| {
         match stage {
             Stage::ZoomUI => {
                 ZoomState::render(renderer, output, &mut |elem| {
                     elements.push(CosmicElement::Zoom(elem))
                 });
+
             }
             Stage::SessionLock(lock_surface) => {
                 session_lock_elements(renderer, output, lock_surface, blur_strength, &mut |elem| {
@@ -871,35 +881,64 @@ where
                     .map(|id| id.namespace_for_workspace(workspace_idx))
                     .unwrap_or(workspace_idx);
 
-                push_render_elements_from_surface_tree(
-                    renderer,
-                    popup.wl_surface(),
-                    location
-                        .to_local(output)
-                        .as_logical()
-                        .to_physical_precise_round(scale),
-                    geometry.to_local(output).as_logical().to_f64(),
-                    Scale::from(scale),
-                    1.0,
-                    false,
-                    radii,
-                    None,
-                    blur_strength,
-                    FRAME_TIME_FILTER,
-                    &mut |elem| {
-                        elements.extend(
-                            crop_to_output(NamespacedElement::new(elem, namespace).into())
-                                .map(Into::into),
+                let popup_origin_local = location.to_local(output);
+                let popup_visible_local = geometry.to_local(output);
+                let output_size_h = output.geometry().size.h;
+                let opening_elem = if run_popup_anim {
+                    match popup {
+                    smithay::desktop::PopupKind::Xdg(xdg_popup) => {
+                        animations::popup_dissolve::render_opening_popup(
+                            renderer,
+                            xdg_popup,
+                            popup_origin_local,
+                            popup_visible_local,
+                            output_size_h,
+                            scale,
                         )
-                    },
-                    None,
-                )
+                    }
+                    _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(opening) = opening_elem {
+                    elements.extend(
+                        crop_to_output(WorkspaceRenderElement::Window(
+                            crate::shell::CosmicMappedRenderElement::BlurOpen(opening),
+                        ))
+                        .map(Into::into),
+                    );
+                } else {
+                    push_render_elements_from_surface_tree(
+                        renderer,
+                        popup.wl_surface(),
+                        popup_origin_local
+                            .as_logical()
+                            .to_physical_precise_round(scale),
+                        popup_visible_local.as_logical().to_f64(),
+                        Scale::from(scale),
+                        1.0,
+                        false,
+                        radii,
+                        None,
+                        blur_strength,
+                        FRAME_TIME_FILTER,
+                        &mut |elem| {
+                            elements.extend(
+                                crop_to_output(NamespacedElement::new(elem, namespace).into())
+                                    .map(Into::into),
+                            )
+                        },
+                        None,
+                    )
+                }
             }
             Stage::LayerSurface {
                 layer,
                 location,
                 workspace_idx,
             } => {
+                dock_overlay_insert_idx.get_or_insert(elements.len());
                 let mut geometry = layer.geometry().as_global();
                 geometry.loc += location;
                 let geometry = geometry.to_local(output).as_logical();
@@ -919,29 +958,65 @@ where
                     .map(|id| id.namespace_for_workspace(workspace_idx))
                     .unwrap_or(workspace_idx);
 
-                push_render_elements_from_surface_tree(
+                let layer_loc_local = location.to_local(output);
+                let visible_rect_local = geometry.as_local();
+                let dock_pill_rect_local = padded.as_local();
+                let output_size_local = output.geometry().size.as_local();
+                let output_size_h = output_size_local.h;
+                if let Some(squished) = animations::spring_minimize::render_squished_dock_layer(
                     renderer,
-                    layer.wl_surface(),
-                    location
-                        .to_local(output)
-                        .as_logical()
-                        .to_physical_precise_round(scale),
-                    geometry.to_f64(),
-                    Scale::from(scale),
-                    1.0,
-                    false,
-                    radii,
-                    padded.to_f64(),
-                    blur_strength,
-                    FRAME_TIME_FILTER,
-                    &mut |elem| {
-                        elements.extend(
-                            crop_to_output(NamespacedElement::new(elem, namespace).into())
-                                .map(Into::into),
-                        )
-                    },
-                    None,
-                );
+                    &layer,
+                    layer_loc_local,
+                    dock_pill_rect_local,
+                    output_size_h,
+                    scale,
+                ) {
+                    elements.extend(
+                        crop_to_output(WorkspaceRenderElement::Window(
+                            crate::shell::CosmicMappedRenderElement::BlurOpen(squished),
+                        ))
+                        .map(Into::into),
+                    );
+                } else if let Some(opening_overlay) = run_popup_anim.then(|| {
+                    animations::popup_dissolve::render_opening_overlay_layer(
+                        renderer,
+                        &layer,
+                        layer_loc_local,
+                        visible_rect_local,
+                        output_size_local,
+                        scale,
+                    )
+                }).flatten() {
+                    elements.extend(
+                        crop_to_output(WorkspaceRenderElement::Window(
+                            crate::shell::CosmicMappedRenderElement::BlurOpen(opening_overlay),
+                        ))
+                        .map(Into::into),
+                    );
+                } else {
+                    push_render_elements_from_surface_tree(
+                        renderer,
+                        layer.wl_surface(),
+                        layer_loc_local
+                            .as_logical()
+                            .to_physical_precise_round(scale),
+                        geometry.to_f64(),
+                        Scale::from(scale),
+                        1.0,
+                        false,
+                        radii,
+                        padded.to_f64(),
+                        blur_strength,
+                        FRAME_TIME_FILTER,
+                        &mut |elem| {
+                            elements.extend(
+                                crop_to_output(NamespacedElement::new(elem, namespace).into())
+                                    .map(Into::into),
+                            )
+                        },
+                        None,
+                    );
+                }
             }
             Stage::OverrideRedirect { surface, location } => {
                 if let Some(wl_surface) = surface.wl_surface() {
@@ -1052,6 +1127,22 @@ where
 
         ControlFlow::Continue(())
     })?;
+
+    let insert_at = dock_overlay_insert_idx.unwrap_or(0).min(elements.len());
+    for morphed in animations::spring_minimize::take_pending_morph_overlays() {
+        if let Some(cropped) = crop_to_output(WorkspaceRenderElement::Window(
+            crate::shell::CosmicMappedRenderElement::BlurOpen(morphed),
+        )) {
+            elements.insert(insert_at, cropped.into());
+        }
+    }
+    if run_popup_anim { for closing in animations::popup_dissolve::finish_frame_closing_elements(renderer) {
+        if let Some(cropped) = crop_to_output(WorkspaceRenderElement::Window(
+            crate::shell::CosmicMappedRenderElement::BlurOpen(closing),
+        )) {
+            elements.insert(insert_at, cropped.into());
+        }
+    } }
 
     Ok(elements)
 }

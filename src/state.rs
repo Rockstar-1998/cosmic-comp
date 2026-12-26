@@ -1505,9 +1505,16 @@ impl Common {
             }
         });
 
+        // Offscreen layer animations (Dock squish/resize, Launcher/App Library spring, panel popups)
+        // bypass push_render_elements_from_surface_tree, so render_element_states may omit them and
+        // clear surface_primary_scanout_output. Always deliver frame callbacks to mapped layers on
+        // this output so cosmic-panel / cosmic-launcher / cosmic-app-library never stall.
+        let should_send_layer = |surface: &WlSurface, states: &SurfaceData| {
+            should_send(surface, states).or_else(|| Some(output.clone()))
+        };
         let map = smithay::desktop::layer_map_for_output(output);
         for layer_surface in map.layers() {
-            layer_surface.send_frame(output, time, THROTTLE, should_send);
+            layer_surface.send_frame(output, time, THROTTLE, should_send_layer);
         }
     }
 }

@@ -299,10 +299,10 @@ pub fn minimize_rectangle(output: &Output, window: &CosmicSurface) -> Rectangle<
             let output_size = output.geometry().size;
             Rectangle::new(
                 Point::from((
-                    (output_size.w / 2) - 100,
-                    output_size.h - (output_size.h / 3) - 50,
+                    (output_size.w / 2) - 28,
+                    output_size.h - 56,
                 )),
-                Size::from((200, 100)),
+                Size::from((56, 56)),
             )
         })
         .as_local()

@@ -79,6 +79,7 @@ enum Animation {
         start: Instant,
         previous_geometry: Rectangle<i32, Local>,
         target_geometry: Rectangle<i32, Local>,
+        initial_velocity: (f32, f32),
     },
     Unminimize {
         start: Instant,
@@ -92,6 +93,7 @@ enum Animation {
     Open {
         start: Instant,
         geometry: Rectangle<i32, Local>,
+        from_dock: Option<Rectangle<i32, Local>>,
     },
 }
 
@@ -109,7 +111,7 @@ impl Animation {
         match self {
             Animation::Tiled { .. } => ANIMATION_DURATION,
             Animation::Minimize { .. } | Animation::Unminimize { .. } => {
-                MINIMIZE_ANIMATION_DURATION
+                crate::backend::render::animations::spring_minimize::SPRING_MINIMIZE_CONFIG.duration
             }
             Animation::Shake { .. } => SHAKE_ANIMATION_DURATION,
             Animation::Open { .. } => crate::backend::render::animations::blur_open::OPEN_ANIM_CONFIG.duration,
@@ -132,9 +134,10 @@ impl Animation {
     fn alpha(&self) -> f32 {
         match self {
             Animation::Tiled { .. } | Animation::Shake { .. } => 1.0,
-            Animation::Minimize { .. } => super::minimize_alpha(self.eased_progress()),
-            Animation::Unminimize { .. } => super::unminimize_alpha(self.eased_progress()),
-            Animation::Open { .. } => crate::backend::render::animations::blur_open::eval_open_alpha(self.progress()),
+            Animation::Minimize { .. } => crate::backend::render::animations::spring_minimize::eval_minimize_alpha(self.progress()),
+            Animation::Unminimize { .. } => crate::backend::render::animations::spring_minimize::eval_unminimize_alpha(self.progress()),
+            Animation::Open { from_dock: Some(_), .. } => crate::backend::render::animations::spring_minimize::eval_unminimize_alpha(self.progress()),
+            Animation::Open { from_dock: None, .. } => crate::backend::render::animations::blur_open::eval_open_alpha(self.progress()),
         }
     }
 
@@ -172,13 +175,50 @@ impl Animation {
                 geometry.loc.x += offset;
                 return geometry;
             }
-            Animation::Open { .. } => return current_geometry,
-            Animation::Minimize {
-                target_geometry, ..
+            Animation::Open {
+                start,
+                geometry,
+                from_dock: Some(dock_rect),
+            } => {
+                let elapsed = Instant::now().duration_since(*start).as_secs_f32();
+                return crate::backend::render::animations::spring_minimize::eval_spring_rect(
+                    *dock_rect,
+                    *geometry,
+                    (0.0, 0.0),
+                    elapsed,
+                    crate::backend::render::animations::spring_minimize::MorphMode::DockOpen,
+                );
             }
-            | Animation::Unminimize {
-                target_geometry, ..
-            } => *target_geometry,
+            Animation::Open { from_dock: None, .. } => return current_geometry,
+            Animation::Minimize {
+                start,
+                previous_geometry,
+                target_geometry,
+                initial_velocity,
+            } => {
+                let elapsed = Instant::now().duration_since(*start).as_secs_f32();
+                return crate::backend::render::animations::spring_minimize::eval_spring_rect(
+                    *previous_geometry,
+                    *target_geometry,
+                    *initial_velocity,
+                    elapsed,
+                    crate::backend::render::animations::spring_minimize::MorphMode::Minimize,
+                );
+            }
+            Animation::Unminimize {
+                start,
+                previous_geometry,
+                target_geometry,
+            } => {
+                let elapsed = Instant::now().duration_since(*start).as_secs_f32();
+                return crate::backend::render::animations::spring_minimize::eval_spring_rect(
+                    *previous_geometry,
+                    *target_geometry,
+                    (0.0, 0.0),
+                    elapsed,
+                    crate::backend::render::animations::spring_minimize::MorphMode::Unminimize,
+                );
+            }
             Animation::Tiled { .. } => {
                 if let Some(target_rect) =
                     tiled_state.map(|state| state.relative_geometry(output_geometry, gaps))
@@ -407,6 +447,7 @@ impl FloatingLayout {
         }
 
         mapped.moved_since_mapped.store(true, Ordering::SeqCst);
+        mapped.has_played_open_anim.store(true, Ordering::SeqCst);
 
         if animate {
             if let Some(existing_anim) = self.animations.get_mut(&mapped) {
@@ -663,6 +704,7 @@ impl FloatingLayout {
         mapped.configure();
 
         if let Some(previous_geometry) = prev.or(already_mapped) {
+            mapped.has_played_open_anim.store(true, Ordering::SeqCst);
             self.animations.insert(
                 mapped.clone(),
                 Animation::Tiled {
@@ -670,12 +712,13 @@ impl FloatingLayout {
                     previous_geometry,
                 },
             );
-        } else {
+        } else if !mapped.has_played_open_anim.swap(true, Ordering::SeqCst) {
             self.animations.insert(
                 mapped.clone(),
                 Animation::Open {
                     start: Instant::now(),
                     geometry: Rectangle::new(position, win_geo.size),
+                    from_dock: crate::backend::render::animations::spring_minimize::take_recent_dock_launch(),
                 },
             );
         }
@@ -714,6 +757,8 @@ impl FloatingLayout {
         self.space.refresh();
         let target_geometry = self.space.element_geometry(&mapped).unwrap().as_local();
 
+        crate::backend::render::animations::spring_minimize::consume_dock_press_no_regrow();
+        crate::backend::render::animations::spring_minimize::notify_window_unminimized();
         self.animations.insert(
             mapped,
             Animation::Unminimize {
@@ -732,7 +777,10 @@ impl FloatingLayout {
         let mut mapped_geometry = self.space.element_geometry(window).map(RectExt::as_local)?;
         let _ = self.animations.remove(window);
 
-        if let Some(to) = to {
+        window.has_played_open_anim.store(true, Ordering::SeqCst);
+
+        if let Some(target_geometry) = to {
+            crate::backend::render::animations::spring_minimize::notify_window_minimized();
             self.animations.insert(
                 window.clone(),
                 Animation::Minimize {
@@ -744,7 +792,8 @@ impl FloatingLayout {
                     } else {
                         mapped_geometry
                     },
-                    target_geometry: to,
+                    target_geometry,
+                    initial_velocity: (0.0, 0.0),
                 },
             );
         }
@@ -1476,7 +1525,11 @@ impl FloatingLayout {
     }
 
     pub fn animations_going(&self) -> bool {
-        self.dirty.swap(false, Ordering::SeqCst) || !self.animations.is_empty()
+        self.dirty.swap(false, Ordering::SeqCst)
+            || !self.animations.is_empty()
+            || crate::backend::render::animations::spring_minimize::has_active_dock_fx()
+            || crate::backend::render::animations::popup_dissolve::has_active_popup_anim()
+            || crate::backend::render::animations::blur_open::has_active_close_anim()
     }
 
     pub fn update_animation_state(&mut self) {
@@ -1669,7 +1722,7 @@ impl FloatingLayout {
             };
 
             let open_anim_progress = self.animations.get(elem).and_then(|anim| {
-                if matches!(anim, Animation::Open { .. }) {
+                if matches!(anim, Animation::Open { from_dock: None, .. }) {
                     Some(anim.progress())
                 } else {
                     None
@@ -1678,6 +1731,17 @@ impl FloatingLayout {
 
             let focus_alpha = if let Some(u) = open_anim_progress {
                 alpha * crate::backend::render::animations::blur_open::eval_focus_indicator_alpha(u)
+            } else if let Some(anim) = self.animations.get(elem) {
+                match anim {
+                    Animation::Minimize { .. } => 0.0,
+                    Animation::Unminimize { .. } | Animation::Open { from_dock: Some(_), .. } => {
+                        alpha
+                            * crate::backend::render::animations::spring_minimize::eval_unminimize_focus_alpha(
+                                anim.progress(),
+                            )
+                    }
+                    _ => alpha,
+                }
             } else {
                 alpha
             };
@@ -1722,6 +1786,98 @@ impl FloatingLayout {
                         ],
                     );
                     push(element.into());
+                }
+            }
+
+            let min_unmin_info = self.animations.get(elem).and_then(|anim| match anim {
+                Animation::Minimize {
+                    previous_geometry,
+                    target_geometry,
+                    ..
+                } => Some((
+                    anim.progress(),
+                    *previous_geometry,
+                    *target_geometry,
+                    crate::backend::render::animations::spring_minimize::MorphMode::Minimize,
+                )),
+                Animation::Unminimize {
+                    previous_geometry,
+                    target_geometry,
+                    ..
+                } => Some((
+                    anim.progress(),
+                    *previous_geometry,
+                    *target_geometry,
+                    crate::backend::render::animations::spring_minimize::MorphMode::Unminimize,
+                )),
+                Animation::Open {
+                    geometry: target_geometry,
+                    from_dock: Some(dock_rect),
+                    ..
+                } => Some((
+                    anim.progress(),
+                    *dock_rect,
+                    *target_geometry,
+                    crate::backend::render::animations::spring_minimize::MorphMode::DockOpen,
+                )),
+                _ => None,
+            });
+
+            if let Some((u, from_local, to_local, morph_mode)) = min_unmin_info {
+                use crate::backend::render::animations::spring_minimize::{self, MorphMode};
+                let src_local_size = if matches!(morph_mode, MorphMode::Unminimize | MorphMode::DockOpen) {
+                    to_local.size
+                } else {
+                    from_local.size
+                };
+                let src_phys_size = src_local_size
+                    .as_logical()
+                    .to_physical_precise_round(output_scale);
+                let cur_phys_geo = geometry.as_logical().to_physical_precise_round(output_scale);
+                let elem_loc_phys = elem
+                    .geometry()
+                    .loc
+                    .to_physical_precise_round(output_scale);
+                let offscreen_loc = Point::from((0, 0)) - elem_loc_phys;
+
+                let mut off_upper = Vec::new();
+                let mut off_lower = Vec::new();
+                elem.push_render_elements(
+                    renderer,
+                    offscreen_loc,
+                    None,
+                    output_scale.into(),
+                    1.0,
+                    None,
+                    scanout_node,
+                    &mut |e| {
+                        if !smithay::backend::renderer::element::Element::is_framebuffer_effect(&e) {
+                            off_upper.push(e);
+                        }
+                    },
+                    &mut |e| {
+                        if !smithay::backend::renderer::element::Element::is_framebuffer_effect(&e) {
+                            off_lower.push(e);
+                        }
+                    },
+                );
+                off_upper.extend(off_lower);
+
+                if let Some(morphed) = spring_minimize::render_morphed_window(
+                    renderer,
+                    output,
+                    &off_upper,
+                    src_phys_size,
+                    cur_phys_geo,
+                    from_local,
+                    to_local,
+                    output_scale,
+                    u,
+                    alpha,
+                    morph_mode,
+                ) {
+                    spring_minimize::push_pending_morph_overlay(morphed);
+                    continue;
                 }
             }
 
@@ -1821,6 +1977,72 @@ impl FloatingLayout {
             for elem in lower_elements.drain(..) {
                 push(elem);
             }
+
+            // Periodically snapshot live non-animating floating windows for reverse blur_open close anim
+            if self.animations.get(elem).is_none() {
+                use crate::backend::render::animations::blur_open;
+                let win_id = blur_open::window_anim_id(elem);
+                let win_phys_geo = geometry
+                    .as_logical()
+                    .to_physical_precise_round(output_scale);
+                let active_win = elem.active_window();
+                let commit_gen = blur_open::surface_buffer_gen(&active_win);
+                if blur_open::should_capture_window_snapshot(win_id, commit_gen, win_phys_geo) {
+                    let cfg = *blur_open::OPEN_ANIM_CONFIG;
+                    let pad = ((cfg.max_blur_offset as f64 * output_scale.max(1.0) * 3.0).ceil() as i32)
+                        .clamp(16, 48);
+                    let elem_loc_phys = elem
+                        .geometry()
+                        .loc
+                        .to_physical_precise_round(output_scale);
+                    let offscreen_loc = Point::from((pad, pad)) - elem_loc_phys;
+                    let mut off_upper = Vec::new();
+                    let mut off_lower = Vec::new();
+                    elem.push_render_elements(
+                        renderer,
+                        offscreen_loc,
+                        None,
+                        output_scale.into(),
+                        1.0,
+                        None,
+                        scanout_node,
+                        &mut |e| {
+                            if !smithay::backend::renderer::element::Element::is_framebuffer_effect(&e) {
+                                off_upper.push(e);
+                            }
+                        },
+                        &mut |e| {
+                            if !smithay::backend::renderer::element::Element::is_framebuffer_effect(&e) {
+                                off_lower.push(e);
+                            }
+                        },
+                    );
+                    if let Some(shadow_element) = elem.shadow_render_element(
+                        renderer,
+                        offscreen_loc,
+                        None,
+                        output_scale.into(),
+                        1.,
+                        1.0,
+                    ) {
+                        off_upper.push(shadow_element);
+                    }
+                    off_upper.extend(off_lower);
+                    blur_open::capture_window_snapshot(
+                        renderer,
+                        win_id,
+                        elem.active_window(),
+                        &off_upper,
+                        win_phys_geo,
+                        pad,
+                        output_scale,
+                    );
+                }
+            }
+        }
+
+        for closing_elem in crate::backend::render::animations::blur_open::render_closing_windows(renderer) {
+            push(CosmicMappedRenderElement::BlurOpen(closing_elem));
         }
     }
 
