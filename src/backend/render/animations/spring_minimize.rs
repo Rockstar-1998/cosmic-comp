@@ -596,6 +596,7 @@ impl DockSquishShader {
                 UniformName::new("squish_scale", UniformType::_1f),
                 UniformName::new("reveal_x", UniformType::_1f),
                 UniformName::new("reveal_alpha", UniformType::_1f),
+                UniformName::new("corner_radius", UniformType::_1f),
             ],
         )?;
         Ok(DockSquishShader { program })
@@ -614,11 +615,22 @@ impl DockSquishShader {
 /// 1) Live jelly-squish on the clicked icon cell (`icon_rect`)
 /// 2) Smooth spring-eased Dock bar expansion/contraction when icons are added or removed
 /// Returns None if neither effect is active for this layer (zero overhead normal rendering).
+fn read_dock_border_radius_override() -> Option<f32> {
+    let home = std::env::var_os("HOME")?;
+    let path = std::path::Path::new(&home)
+        .join(".config/cosmic/com.system76.CosmicPanel.Dock/v1/border_radius_override");
+    let text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    let inner = trimmed.strip_prefix("Some(")?.strip_suffix(')')?;
+    inner.trim().parse::<f32>().ok()
+}
+
 pub fn render_squished_dock_layer<R>(
     renderer: &mut R,
     layer: &LayerSurface,
     surface_origin_local: Point<i32, Local>,
     visible_rect_local: Rectangle<i32, Local>,
+    dock_corner_radius_logical: f32,
     output_size_h: i32,
     output_scale: f64,
 ) -> Option<RescaleRenderElement<TextureRenderElement<GlesTexture>>>
@@ -759,6 +771,16 @@ where
             Uniform::new("squish_scale", squish_scale),
             Uniform::new("reveal_x", reveal_x_phys),
             Uniform::new("reveal_alpha", reveal_alpha),
+            Uniform::new(
+                "corner_radius",
+                if dock_corner_radius_logical > 0.5 {
+                    (dock_corner_radius_logical as f64 * output_scale) as f32
+                } else if let Some(cfg_r) = read_dock_border_radius_override() {
+                    (cfg_r as f64 * output_scale) as f32
+                } else {
+                    out_phys_size.h as f32 * 0.5
+                },
+            ),
         ];
         frame
             .render_texture_from_to(

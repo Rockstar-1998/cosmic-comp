@@ -27,6 +27,7 @@ pub struct ShadowParameters {
     alpha: f32,
     radius: [u8; 4],
     dark_mode: bool,
+    focus_style: u8,
 }
 type ShadowCache = RefCell<HashMap<CosmicMappedKey, (ShadowParameters, HollowShaderElement)>>;
 
@@ -49,6 +50,7 @@ impl ShadowShader {
         alpha: f32,
         scale: f64,
         dark_mode: bool,
+        focus_style: u8,
     ) -> HollowShaderElement {
         let params = ShadowParameters {
             geo,
@@ -56,6 +58,7 @@ impl ShadowShader {
             alpha,
             radius,
             dark_mode,
+            focus_style,
         };
         let ceil = |logical: f64| (logical * scale).ceil() / scale;
 
@@ -81,10 +84,34 @@ impl ShadowShader {
         {
             let shader = Self::get(renderer);
 
-            let softness = 25.;
-            let spread = 5.;
-            let offset = [0., 5.];
-            let color = [0., 0., 0., if dark_mode { 0.45 } else { 0.35 }];
+            // Focus elevation (Plan A): deep soft shadow on focused windows, faint shadow on unfocused
+            // windows, and a neat soft shadow for focused tiled windows.
+            let (softness, spread, offset, color) = match focus_style {
+                1 => (
+                    34.0,
+                    6.0,
+                    [0.0, 9.0],
+                    [0.0, 0.0, 0.0, if dark_mode { 0.62 } else { 0.46 }],
+                ),
+                2 => (
+                    18.0,
+                    2.0,
+                    [0.0, 3.0],
+                    [0.0, 0.0, 0.0, if dark_mode { 0.20 } else { 0.14 }],
+                ),
+                3 => (
+                    26.0,
+                    4.0,
+                    [0.0, 5.0],
+                    [0.0, 0.0, 0.0, if dark_mode { 0.50 } else { 0.38 }],
+                ),
+                _ => (
+                    25.0,
+                    5.0,
+                    [0.0, 5.0],
+                    [0.0, 0.0, 0.0, if dark_mode { 0.45 } else { 0.35 }],
+                ),
+            };
             let radius = radius.map(|r| ceil(r as f64));
 
             let width = softness;

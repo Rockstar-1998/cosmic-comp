@@ -545,6 +545,7 @@ impl Workspace {
             || self.floating_layer.animations_going()
             || self.fullscreen_surfaces.iter().any(|f| f.is_animating())
             || self.dirty.swap(false, Ordering::SeqCst)
+            || crate::backend::render::animations::drag_dim::has_active_dim_anim()
     }
 
     pub fn update_animations(&mut self) -> HashMap<ClientId, Client> {
@@ -1753,6 +1754,7 @@ impl Workspace {
         {
             // floating surfaces
             let alpha = overview.0.floating_alpha();
+            let drag_dim = crate::backend::render::animations::drag_dim::current_frame(last_active_seat);
 
             self.floating_layer.render(
                 renderer,
@@ -1773,6 +1775,7 @@ impl Workspace {
                 theme,
                 scanout_node,
                 &mut |elem| push(elem.into()),
+                    &drag_dim,
             );
 
             let alpha = match &overview.0 {
@@ -1810,6 +1813,7 @@ impl Workspace {
                 theme,
                 scanout_node,
                 &mut |elem| push(elem.into()),
+                    &drag_dim,
             );
 
             if let Some(alpha) = alpha {
@@ -1928,9 +1932,10 @@ impl Workspace {
         {
             // floating surfaces
             let alpha = overview.0.floating_alpha();
+            let drag_dim = crate::backend::render::animations::drag_dim::current_frame(last_active_seat);
 
             self.floating_layer
-                .render_popups(renderer, alpha, scanout_node, &mut |elem| push(elem.into()));
+                .render_popups(renderer, alpha, scanout_node, &mut |elem| push(elem.into()), &drag_dim);
 
             //tiling surfaces
             self.tiling_layer.render_popups(
@@ -1941,6 +1946,7 @@ impl Workspace {
                 theme,
                 scanout_node,
                 &mut |elem| push(elem.into()),
+                    &drag_dim,
             );
         }
     }

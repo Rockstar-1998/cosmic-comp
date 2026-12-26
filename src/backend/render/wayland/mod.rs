@@ -90,14 +90,18 @@ pub fn push_render_elements_from_surface_tree<R>(
                     ) {
                         Ok(Some(surface)) => {
                             let blur_geo = blur_geometry.unwrap_or(geometry);
-                            blur = BlurElement::from_surface(
-                                renderer,
-                                states,
-                                blur_geo,
-                                scale.x,
-                                radii,
-                                blur_strength,
-                            );
+                            // Drag-dim: BlurElement is an opaque framebuffer effect that ignores surface alpha;
+                            // skip it for translucent windows so no frosted slab remains behind dimmed windows.
+                            if alpha >= 0.999 {
+                                blur = BlurElement::from_surface(
+                                    renderer,
+                                    states,
+                                    blur_geo,
+                                    scale.x,
+                                    radii,
+                                    blur_strength,
+                                );
+                            }
                             let elem: SurfaceRenderElement<R> = if radii.iter().any(|r| *r != 0)
                                 && should_clip
                                 && ClippedSurfaceRenderElement::will_clip(

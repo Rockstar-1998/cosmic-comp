@@ -9,10 +9,11 @@ uniform vec4 icon_rect;
 uniform float squish_scale;
 uniform float reveal_x;
 uniform float reveal_alpha;
+uniform float corner_radius;
 
 void main() {
     vec2 out_px = v_coords * out_size;
-    float r = out_size.y * 0.5;
+    float r = clamp(corner_radius, 0.0, out_size.y * 0.5);
     bool resizing = abs(out_size.x - dock_size.x) > 0.5;
 
     // Sample pure Dock pill background color from top-center margin (never touches icons or dots)
@@ -50,7 +51,7 @@ void main() {
         }
 
         // Shrinking Dock: heal the transparent outer corners of src_tex right cap using premul SRC_OVER
-        if (resizing && out_size.x > dock_size.x && out_px.x > dock_size.x - r) {
+        if (resizing && out_size.x > dock_size.x && out_px.x > dock_size.x - r - 2.0) {
             final_col = final_col + pill_bg * (1.0 - final_col.a);
         }
     }
@@ -62,11 +63,12 @@ void main() {
         final_col = mix(pill_bg, final_col, eff_alpha);
     }
 
-    // Apply crisp anti-aliased stadium right-cap SDF mask during resize
+    // Apply crisp anti-aliased rounded-rectangle right-edge SDF mask matching Dock corner_radius
     float cap_mask = 1.0;
-    if (resizing && out_px.x >= out_size.x - r) {
-        vec2 rc = vec2(out_size.x - r, r);
-        float d = length(out_px - rc) - r;
+    if (resizing && out_px.x >= out_size.x - r - 1.5) {
+        vec2 half_sz = out_size * 0.5;
+        vec2 q = abs(out_px - half_sz) - (half_sz - vec2(r));
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
         cap_mask = 1.0 - smoothstep(-0.75, 0.75, d);
     }
 

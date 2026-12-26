@@ -684,9 +684,20 @@ impl CosmicStack {
             }
 
             let round = p.appearance_conf.clip_tiled_windows || !p.tiled;
-            if p.tiled && !p.appearance_conf.shadow_tiled_windows {
+            let shadow_style = if p.tiled {
+                if p.activated {
+                    Some(3u8)
+                } else if p.appearance_conf.shadow_tiled_windows {
+                    Some(2u8)
+                } else {
+                    None
+                }
+            } else {
+                Some(if p.activated { 1u8 } else { 2u8 })
+            };
+            let Some(shadow_style) = shadow_style else {
                 return None;
-            }
+            };
             let radii = if round {
                 p.theme
                     .cosmic()
@@ -715,9 +726,10 @@ impl CosmicStack {
                     window_key,
                     geo.to_i32_round().as_local(),
                     radii,
-                    if p.activated { alpha } else { alpha * 0.75 },
+                    alpha,
                     output_scale.x,
                     p.theme.cosmic().is_dark,
+                    shadow_style,
                 ))
                 .into(),
             )

@@ -9,7 +9,7 @@ use smithay::{
     backend::{
         allocator::Fourcc,
         renderer::{
-            Bind, Color32F, Frame, Offscreen, Renderer, Texture,
+            Bind, Color32F, ExportMem, Frame, Offscreen, Renderer, Texture,
             element::{
                 Kind, RenderElement,
                 texture::{TextureRenderBuffer, TextureRenderElement},
@@ -584,6 +584,122 @@ struct CachedWindowSnapshot {
     output_scale: f64,
     commit_gen: u64,
     captured_at: Instant,
+    thumb_exported_at: Option<Instant>,
+    thumb_size: (u32, u32),
+    thumb_title: String,
+    thumb_app_id: String,
+}
+
+const THUMB_DIR: &str = "/tmp/cosmic-win-thumbs";
+
+static THUMB_DIR_INIT: std::sync::Once = std::sync::Once::new();
+
+fn ensure_thumb_dir() {
+    THUMB_DIR_INIT.call_once(|| {
+        let _ = std::fs::create_dir_all(THUMB_DIR);
+        if let Ok(entries) = std::fs::read_dir(THUMB_DIR) {
+            for e in entries.flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    });
+}
+
+fn sanitize_tsv(s: &str) -> String {
+    s.chars()
+        .map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c })
+        .collect()
+}
+
+fn write_thumb_index(snapshots: &HashMap<usize, CachedWindowSnapshot>) {
+    ensure_thumb_dir();
+    let mut lines = String::new();
+    for (id, snap) in snapshots {
+        if snap.thumb_size.0 == 0 || snap.thumb_size.1 == 0 {
+            continue;
+        }
+        let app_id = sanitize_tsv(&snap.thumb_app_id);
+        let title = sanitize_tsv(&snap.thumb_title);
+        lines.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            id, snap.thumb_size.0, snap.thumb_size.1, app_id, title
+        ));
+    }
+    let tmp = format!("{}/index.tsv.tmp", THUMB_DIR);
+    let dst = format!("{}/index.tsv", THUMB_DIR);
+    if std::fs::write(&tmp, lines).is_ok() {
+        let _ = std::fs::rename(&tmp, &dst);
+    }
+}
+
+fn export_window_thumbnail(
+    gles: &mut GlesRenderer,
+    id: usize,
+    tex_sharp: &GlesTexture,
+    win_phys_geo: Rectangle<i32, Physical>,
+    pad: i32,
+) -> Option<(u32, u32)> {
+    let w = win_phys_geo.size.w;
+    let h = win_phys_geo.size.h;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let max_w = 384.0f32;
+    let max_h = 240.0f32;
+    let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
+    let tw = ((w as f32 * scale).round() as i32).max(1);
+    let th = ((h as f32 * scale).round() as i32).max(1);
+
+    let thumb_phys: Size<i32, Physical> = Size::from((tw, th));
+    let thumb_buf = thumb_phys.to_logical(1).to_buffer(1, Transform::Normal);
+    let full_rect = Rectangle::from_size(thumb_phys);
+
+    let mut thumb_tex =
+        Offscreen::<GlesTexture>::create_buffer(gles, Fourcc::Abgr8888, thumb_buf).ok()?;
+    let mut fb = gles.bind(&mut thumb_tex).ok()?;
+    {
+        let mut frame = gles.render(&mut fb, thumb_phys, Transform::Normal).ok()?;
+        let _ = frame.clear(Color32F::new(0.08, 0.08, 0.10, 1.0), &[full_rect]);
+        let src_crop = Rectangle::new(
+            Point::from((pad as f64, pad as f64)),
+            Size::from((w as f64, h as f64)),
+        );
+        let _ = frame.render_texture_from_to(
+            tex_sharp,
+            src_crop,
+            full_rect,
+            &[full_rect],
+            &[],
+            Transform::Normal,
+            1.0,
+            None,
+            &[],
+        );
+        frame.finish().ok()?;
+    }
+
+    let mapping = gles
+        .copy_framebuffer(&fb, Rectangle::from_size(thumb_buf), Fourcc::Abgr8888)
+        .ok()?;
+    let rgba = gles.map_texture(&mapping).ok()?;
+    let expected = (tw as usize) * (th as usize) * 4;
+    if rgba.len() < expected {
+        return None;
+    }
+
+    ensure_thumb_dir();
+    let mut payload = Vec::with_capacity(8 + expected);
+    payload.extend_from_slice(&(tw as u32).to_le_bytes());
+    payload.extend_from_slice(&(th as u32).to_le_bytes());
+    payload.extend_from_slice(&rgba[..expected]);
+
+    let tmp = format!("{}/win_{}.rgba.tmp", THUMB_DIR, id);
+    let dst = format!("{}/win_{}.rgba", THUMB_DIR, id);
+    if std::fs::write(&tmp, &payload).is_ok() && std::fs::rename(&tmp, &dst).is_ok() {
+        Some((tw as u32, th as u32))
+    } else {
+        None
+    }
 }
 
 struct ClosingWindowAnim {
@@ -680,6 +796,37 @@ pub fn capture_window_snapshot<R>(
     }
 
     let commit_gen = surface_buffer_gen(&surface);
+    let title = surface.title();
+    let app_id = surface.app_id();
+
+    let (need_thumb, prev_thumb_size, prev_thumb_at) = CLOSE_ANIM_STATE
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard.snapshots.get(&id).map(|s| {
+                let stale = s
+                    .thumb_exported_at
+                    .map(|t| t.elapsed() >= Duration::from_millis(600))
+                    .unwrap_or(true);
+                let changed = s.win_phys_geo.size != win_phys_geo.size
+                    || s.thumb_title != title
+                    || s.thumb_app_id != app_id;
+                (stale || changed, s.thumb_size, s.thumb_exported_at)
+            })
+        })
+        .unwrap_or((true, (0, 0), None));
+
+    let (thumb_size, thumb_exported_at, exported_now) = if need_thumb {
+        let gles: &mut GlesRenderer = renderer.glow_renderer_mut().borrow_mut();
+        if let Some(sz) = export_window_thumbnail(gles, id, &tex_sharp, win_phys_geo, pad) {
+            (sz, Some(Instant::now()), true)
+        } else {
+            (prev_thumb_size, prev_thumb_at, false)
+        }
+    } else {
+        (prev_thumb_size, prev_thumb_at, false)
+    };
+
     if let Ok(mut guard) = CLOSE_ANIM_STATE.lock() {
         guard.snapshots.insert(
             id,
@@ -691,8 +838,15 @@ pub fn capture_window_snapshot<R>(
                 output_scale,
                 commit_gen,
                 captured_at: Instant::now(),
+                thumb_exported_at,
+                thumb_size,
+                thumb_title: title,
+                thumb_app_id: app_id,
             },
         );
+        if exported_now {
+            write_thumb_index(&guard.snapshots);
+        }
     }
 }
 
@@ -724,8 +878,10 @@ where
         .filter(|(_, snap)| !snap.surface.alive())
         .map(|(id, _)| *id)
         .collect();
+    let had_dead = !dead_ids.is_empty();
     for id in dead_ids {
         if let Some(snap) = guard.snapshots.remove(&id) {
+            let _ = std::fs::remove_file(format!("{}/win_{}.rgba", THUMB_DIR, id));
             guard.closing.push(ClosingWindowAnim {
                 tex_sharp: snap.tex_sharp,
                 win_phys_geo: snap.win_phys_geo,
@@ -734,6 +890,9 @@ where
                 started_at: Instant::now(),
             });
         }
+    }
+    if had_dead {
+        write_thumb_index(&guard.snapshots);
     }
 
     guard

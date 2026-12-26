@@ -963,11 +963,13 @@ where
                 let dock_pill_rect_local = padded.as_local();
                 let output_size_local = output.geometry().size.as_local();
                 let output_size_h = output_size_local.h;
+                let dock_corner_r = radii[1].max(radii[2]) as f32;
                 if let Some(squished) = animations::spring_minimize::render_squished_dock_layer(
                     renderer,
                     &layer,
                     layer_loc_local,
                     dock_pill_rect_local,
+                    dock_corner_r,
                     output_size_h,
                     scale,
                 ) {
@@ -1045,15 +1047,19 @@ where
             }
             Stage::StickyPopups(layout) => {
                 let alpha = overview.0.floating_alpha();
+                let drag_dim = animations::drag_dim::current_frame(last_active_seat);
 
                 layout.render_popups(renderer, alpha, scanout_node, &mut |elem| {
                     if let Some(elem) = crop_to_output(elem.into()) {
                         elements.push(elem.into())
                     }
-                });
+                },
+                &drag_dim,
+                );
             }
             Stage::Sticky(layout) => {
                 let alpha = overview.0.floating_alpha();
+                let drag_dim = animations::drag_dim::current_frame(last_active_seat);
 
                 let current_focus = (!move_active && is_active_space)
                     .then_some(last_active_seat)
@@ -1077,6 +1083,7 @@ where
                             elements.push(elem.into())
                         }
                     },
+                        &drag_dim,
                 );
             }
             Stage::WorkspacePopups { workspace, offset } => {

@@ -411,15 +411,26 @@ impl CosmicWindow {
 
             let clip = (!is_tiled && p.appearance_conf.clip_floating_windows)
                 || (is_tiled && p.appearance_conf.clip_tiled_windows);
-            let should_draw_shadow = if is_tiled {
-                p.appearance_conf.shadow_tiled_windows
+            // Plan A focus elevation: focused windows cast a deep soft shadow (focused tiled windows
+            // also draw a shadow even when shadow_tiled_windows=false so removing the focus ring never
+            // removes focus feedback); unfocused windows cast a faint shadow.
+            let shadow_style = if is_tiled {
+                if activated {
+                    Some(3u8)
+                } else if p.appearance_conf.shadow_tiled_windows {
+                    Some(2u8)
+                } else {
+                    None
+                }
+            } else if p.appearance_conf.clip_floating_windows || has_ssd {
+                Some(if activated { 1u8 } else { 2u8 })
             } else {
-                p.appearance_conf.clip_floating_windows || has_ssd
+                None
             };
 
-            if !should_draw_shadow {
+            let Some(shadow_style) = shadow_style else {
                 return None;
-            }
+            };
             let mut radii = p
                 .theme
                 .cosmic()
@@ -456,9 +467,10 @@ impl CosmicWindow {
                     window_key,
                     geo.to_i32_round().as_local(),
                     radii,
-                    if activated { alpha } else { alpha * 0.75 },
+                    alpha,
                     output_scale.x,
                     p.theme.cosmic().is_dark,
+                    shadow_style,
                 ))
                 .into(),
             )

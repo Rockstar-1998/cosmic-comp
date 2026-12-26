@@ -44,11 +44,20 @@ pub struct WinitState {
     output: Output,
     damage_tracker: OutputDamageTracker,
     screen_filter_state: ScreenFilterStorage,
+    render_ping: ping::Ping,
+    render_fail_count: u32,
+    render_retry_not_before: Option<std::time::Instant>,
+    render_suppressed_logs: u32,
+    render_retry_timer_active: bool,
 }
 
 impl WinitState {
     #[profiling::function]
     pub fn render_output(&mut self, state: &mut Common) -> Result<()> {
+        let win_size = self.backend.window_size();
+        if win_size.w <= 0 || win_size.h <= 0 {
+            return Ok(());
+        }
         let age = self.backend.buffer_age().unwrap_or(0);
         let (renderer, mut fb) = self
             .backend
@@ -101,6 +110,58 @@ impl WinitState {
         };
 
         Ok(())
+    }
+
+    /// True when no render-error backoff cooldown is active.
+    pub fn render_cooled_down(&self) -> bool {
+        self.render_retry_not_before
+            .map(|t| std::time::Instant::now() >= t)
+            .unwrap_or(true)
+    }
+
+    /// Wakes the winit event loop and requests an output redraw via render_ping.
+    /// Skips while in error backoff so commit/timer storms never hammer a lost surface.
+    pub fn schedule_render(&mut self) {
+        if self.render_cooled_down() {
+            self.render_ping.ping();
+        }
+    }
+
+    pub fn note_render_success(&mut self) {
+        if self.render_fail_count > 0 {
+            info!(
+                "winit render recovered after {} failed attempts ({} duplicate errors suppressed)",
+                self.render_fail_count, self.render_suppressed_logs
+            );
+        }
+        self.render_fail_count = 0;
+        self.render_retry_not_before = None;
+        self.render_suppressed_logs = 0;
+    }
+
+    pub fn note_render_failure(&mut self, err: &anyhow::Error) -> Duration {
+        self.render_fail_count = self.render_fail_count.saturating_add(1);
+        let exp = (self.render_fail_count - 1).min(4);
+        let ms = (200u64 << exp).min(2000);
+        let delay = Duration::from_millis(ms);
+        self.render_retry_not_before = Some(std::time::Instant::now() + delay);
+        if self.render_fail_count == 1
+            || self.render_fail_count == 5
+            || self.render_fail_count == 10
+            || self.render_fail_count % 20 == 0
+        {
+            error!(
+                ?err,
+                "Failed to render frame (winit), backing off {}ms (failure #{}, suppressed {})",
+                ms,
+                self.render_fail_count,
+                self.render_suppressed_logs
+            );
+            self.render_suppressed_logs = 0;
+        } else {
+            self.render_suppressed_logs += 1;
+        }
+        delay
     }
 
     pub fn all_outputs(&self) -> Vec<Output> {
@@ -180,13 +241,46 @@ pub fn init_backend(
         ping::make_ping().with_context(|| "Failed to init eventloop timer for winit")?;
     let event_ping_handle = event_ping.clone();
     let render_ping_handle = render_ping.clone();
+    let render_ping_state = render_ping.clone();
     let mut token = Some(
         event_loop
             .handle()
             .insert_source(render_source, move |_, _, state| {
-                if let Err(err) = state.backend.winit().render_output(&mut state.common) {
-                    error!(?err, "Failed to render frame.");
-                    render_ping.ping();
+                if !state.backend.winit().render_cooled_down() {
+                    return;
+                }
+                let render_res = state.backend.winit().render_output(&mut state.common);
+                match render_res {
+                    Ok(()) => {
+                        state.backend.winit().note_render_success();
+                    }
+                    Err(err) => {
+                        let (delay, already_armed) = {
+                            let w = state.backend.winit();
+                            (w.note_render_failure(&err), w.render_retry_timer_active)
+                        };
+                        if !already_armed {
+                            let evlh = state.common.event_loop_handle.clone();
+                            state.backend.winit().render_retry_timer_active = true;
+                            if evlh
+                                .insert_source(
+                                    smithay::reexports::calloop::timer::Timer::from_duration(delay),
+                                    move |_, _, comp_state: &mut crate::state::State| {
+                                        {
+                                            let w = comp_state.backend.winit();
+                                            w.render_retry_timer_active = false;
+                                            w.render_retry_not_before = None;
+                                        }
+                                        comp_state.backend.winit().schedule_render();
+                                        smithay::reexports::calloop::timer::TimeoutAction::Drop
+                                    },
+                                )
+                                .is_err()
+                            {
+                                state.backend.winit().render_retry_timer_active = false;
+                            }
+                        }
+                    }
                 }
                 profiling::finish_frame!();
             })
@@ -220,6 +314,11 @@ pub fn init_backend(
         output: output.clone(),
         damage_tracker: OutputDamageTracker::from_output(&output),
         screen_filter_state: ScreenFilterStorage::default(),
+        render_ping: render_ping_state,
+        render_fail_count: 0,
+        render_retry_not_before: None,
+        render_suppressed_logs: 0,
+        render_retry_timer_active: false,
     });
 
     state
@@ -320,6 +419,7 @@ impl State {
             }
             WinitEvent::Resized { size, .. } => {
                 let winit_state = self.backend.winit();
+                winit_state.render_retry_not_before = None;
                 let output = &winit_state.output;
                 let mode = Mode {
                     size,
@@ -341,7 +441,10 @@ impl State {
                 self.common.output_configuration_state.update();
                 render_ping.ping();
             }
-            WinitEvent::Redraw => render_ping.ping(),
+            WinitEvent::Redraw => {
+                self.backend.winit().render_retry_not_before = None;
+                render_ping.ping();
+            }
             WinitEvent::Input(event) => {
                 self.process_input_event(event, crate::input::InputBackendId::Normal)
             }

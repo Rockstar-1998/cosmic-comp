@@ -148,38 +148,8 @@ impl MoveGrabState {
         );
 
         let active_window_hint = crate::theme::active_window_hint(theme);
-        let radius = self
-            .element()
-            .corner_radius(window_geo.size, self.indicator_thickness);
-
-        if self.indicator_thickness > 0 {
-            push(
-                IndicatorShader::focus_element(
-                    renderer,
-                    Key::Window(Usage::MoveGrabIndicator, self.window.key()),
-                    Rectangle::new(
-                        render_location,
-                        self.window
-                            .geometry()
-                            .size
-                            .to_f64()
-                            .upscale(scale)
-                            .to_i32_round(),
-                    )
-                    .as_local(),
-                    self.indicator_thickness,
-                    radius,
-                    alpha,
-                    output_scale.x,
-                    [
-                        active_window_hint.red,
-                        active_window_hint.green,
-                        active_window_hint.blue,
-                    ],
-                )
-                .into(),
-            )
-        }
+        // Plan A: omit MoveGrabIndicator thick outline; the dragged window stays at 100% opacity with
+        // focus shadow while other windows dim to 30%, which is already a clear drag affordance.
 
         let map_window_element = |elem| match elem {
             CosmicMappedRenderElement::Stack(stack) => {
@@ -868,6 +838,9 @@ impl MoveGrab {
             cursor_state.lock().unwrap().set_shape(CursorIcon::Grabbing);
         }
 
+        crate::backend::render::animations::drag_dim::note_seat(seat);
+        crate::backend::render::animations::drag_dim::kick_timer(&evlh);
+
         MoveGrab {
             window,
             start_data,
@@ -900,6 +873,7 @@ impl MoveGrab {
 
 impl Drop for MoveGrab {
     fn drop(&mut self) {
+        crate::backend::render::animations::drag_dim::kick_timer(&self.evlh.0);
         // No more buttons are pressed, release the grab.
         let output = self.cursor_output.clone();
         let seat = self.seat.clone();

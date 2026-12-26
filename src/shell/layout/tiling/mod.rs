@@ -3919,6 +3919,7 @@ impl TilingLayout {
         theme: &cosmic::theme::CosmicTheme,
         scanout_node: Option<DrmNode>,
         push: &mut dyn FnMut(CosmicMappedRenderElement<R>),
+    drag_dim: &crate::backend::render::animations::drag_dim::DragDimFrame,
     ) where
         R: AsGlowRenderer,
         R::TextureId: Send + Clone + 'static,
@@ -4006,7 +4007,7 @@ impl TilingLayout {
                 swap_desc.is_some(),
                 theme,
                 scanout_node,
-                push,
+                push,drag_dim,
             );
 
             geometries
@@ -4066,7 +4067,7 @@ impl TilingLayout {
             &self.backdrop_id,
             theme,
             scanout_node,
-            push,
+            push,drag_dim,
         );
 
         // tiling hints
@@ -4085,6 +4086,7 @@ impl TilingLayout {
         theme: &cosmic::theme::CosmicTheme,
         scanout_node: Option<DrmNode>,
         push: &mut dyn FnMut(CosmicMappedRenderElement<R>),
+    drag_dim: &crate::backend::render::animations::drag_dim::DragDimFrame,
     ) where
         R: AsGlowRenderer,
         R::TextureId: Send + Clone + 'static,
@@ -4161,7 +4163,7 @@ impl TilingLayout {
                 percentage,
                 swap_desc.is_some(),
                 scanout_node,
-                push,
+                push,drag_dim,
             );
 
             geometries
@@ -4202,7 +4204,7 @@ impl TilingLayout {
             overview,
             swap_desc.clone(),
             scanout_node,
-            push,
+            push,drag_dim,
         );
     }
 
@@ -4880,6 +4882,7 @@ fn render_old_tree_popups<R>(
     is_swap_mode: bool,
     scanout_node: Option<DrmNode>,
     push: &mut dyn FnMut(CosmicMappedRenderElement<R>),
+    drag_dim: &crate::backend::render::animations::drag_dim::DragDimFrame,
 ) where
     R: AsGlowRenderer,
     R::TextureId: Send + Clone + 'static,
@@ -4895,12 +4898,14 @@ fn render_old_tree_popups<R>(
         percentage,
         is_swap_mode,
         |mapped, elem_geometry, geo, alpha, _| {
+            let dim_alpha = drag_dim.alpha_for(mapped);
+            let alpha = alpha * dim_alpha;
             mapped.push_popup_render_elements(
                 renderer,
                 geo.loc.as_logical().to_physical_precise_round(output_scale) - elem_geometry.loc,
                 Scale::from(output_scale),
                 alpha,
-                scanout_node,
+                if dim_alpha < 0.999 { None } else { scanout_node },
                 push,
             )
         },
@@ -4914,11 +4919,12 @@ fn render_old_tree_windows<R>(
     geometries: Option<HashMap<NodeId, Rectangle<i32, Local>>>,
     output_scale: f64,
     percentage: f32,
-    indicator_thickness: u8,
+    _indicator_thickness: u8,
     is_swap_mode: bool,
     theme: &cosmic::theme::CosmicTheme,
     scanout_node: Option<DrmNode>,
     push: &mut dyn FnMut(CosmicMappedRenderElement<R>),
+    drag_dim: &crate::backend::render::animations::drag_dim::DragDimFrame,
 ) where
     R: AsGlowRenderer,
     R::TextureId: Send + Clone + 'static,
@@ -4926,7 +4932,7 @@ fn render_old_tree_windows<R>(
     CosmicWindowRenderElement<R>: RenderElement<R>,
     CosmicStackRenderElement<R>: RenderElement<R>,
 {
-    let window_hint = crate::theme::active_window_hint(theme);
+    let _window_hint = crate::theme::active_window_hint(theme);
     let mut lower_elements = Vec::default();
     let mut shadow_elements = SmallVec::<[_; 4]>::new_const();
 
@@ -4964,22 +4970,10 @@ fn render_old_tree_windows<R>(
         output_scale,
         percentage,
         is_swap_mode,
-        |mapped, elem_geometry, geo, alpha, is_minimizing| {
-            let radius = mapped.corner_radius(geo.size.as_logical(), indicator_thickness);
-            if is_minimizing && indicator_thickness > 0 {
-                push(CosmicMappedRenderElement::FocusIndicator(
-                    IndicatorShader::focus_element(
-                        renderer,
-                        Key::Window(Usage::FocusIndicator, mapped.clone().key()),
-                        geo,
-                        indicator_thickness,
-                        radius,
-                        alpha,
-                        output_scale,
-                        [window_hint.red, window_hint.green, window_hint.blue],
-                    ),
-                ));
-            }
+        |mapped, elem_geometry, geo, alpha, _is_minimizing| {
+            let dim_alpha = drag_dim.alpha_for(mapped);
+            let alpha = alpha * dim_alpha;
+            let scanout_node = if dim_alpha < 0.999 { None } else { scanout_node };
 
             mapped.push_render_elements(
                 renderer,
@@ -4987,8 +4981,8 @@ fn render_old_tree_windows<R>(
                 Some(geo.size.as_logical()),
                 Scale::from(output_scale),
                 alpha,
-                None,
-                scanout_node,
+                if dim_alpha < 0.999 { Some(false) } else { None },
+                if dim_alpha < 0.999 { None } else { scanout_node },
                 &mut |elem| {
                     if let Some(elem) = window_map(elem, geo, elem_geometry) {
                         push(elem);
@@ -5114,6 +5108,7 @@ fn render_new_tree_popups<R>(
     swap_desc: Option<NodeDesc>,
     scanout_node: Option<DrmNode>,
     push: &mut dyn FnMut(CosmicMappedRenderElement<R>),
+    drag_dim: &crate::backend::render::animations::drag_dim::DragDimFrame,
 ) where
     R: AsGlowRenderer,
     R::TextureId: Send + Clone + 'static,
@@ -5140,6 +5135,8 @@ fn render_new_tree_popups<R>(
         |_node_id, data, geo, _original_geo, alpha, _| {
             if let Data::Mapped { mapped, .. } = data {
                 let elem_geometry = mapped.geometry().to_physical_precise_round(output_scale);
+                let dim_alpha = drag_dim.alpha_for(mapped);
+                let alpha = alpha * dim_alpha;
 
                 mapped.push_popup_render_elements(
                     renderer,
@@ -5147,7 +5144,7 @@ fn render_new_tree_popups<R>(
                         - elem_geometry.loc,
                     Scale::from(output_scale),
                     alpha,
-                    scanout_node,
+                    if dim_alpha < 0.999 { None } else { scanout_node },
                     push,
                 );
             }
@@ -5177,6 +5174,7 @@ fn render_new_tree_windows<R>(
     theme: &cosmic::theme::CosmicTheme,
     scanout_node: Option<DrmNode>,
     push: &mut dyn FnMut(CosmicMappedRenderElement<R>),
+    drag_dim: &crate::backend::render::animations::drag_dim::DragDimFrame,
 ) where
     R: AsGlowRenderer,
     R::TextureId: Send + Clone + 'static,
@@ -5343,7 +5341,10 @@ fn render_new_tree_windows<R>(
             if swap_desc.as_ref().map(|desc| &desc.node) == Some(&node_id)
                 || focused.as_ref() == Some(&node_id)
             {
-                if indicator_thickness > 0 || data.is_group() {
+                if indicator_thickness > 0
+                    || data.is_group()
+                    || swap_desc.as_ref().is_some_and(|desc| &desc.node == &node_id)
+                {
                     let mut geo = geo;
 
                     let scale = geo.size.to_f64() / original_geo.size.to_f64();
@@ -5389,11 +5390,8 @@ fn render_new_tree_windows<R>(
                             indicators.push(backdrop.into());
                         }
                     }
-                    if swap_desc
-                        .as_ref()
-                        .is_none_or(|desc| desc.stack_window.is_none())
-                        || focused.as_ref() == Some(&node_id)
-                    {
+                    // Plan A: no normal focus outline; keep only the keyboard-swap target hint ring.
+                    if swap_desc.as_ref().is_some_and(|desc| &desc.node == &node_id) {
                         indicators.push(CosmicMappedRenderElement::FocusIndicator(
                             IndicatorShader::focus_element(
                                 renderer,
@@ -5408,7 +5406,7 @@ fn render_new_tree_windows<R>(
                                 if data.is_group() {
                                     4
                                 } else {
-                                    indicator_thickness
+                                    indicator_thickness.max(3)
                                 },
                                 radius,
                                 alpha,
@@ -5479,6 +5477,8 @@ fn render_new_tree_windows<R>(
 
             if let Data::Mapped { mapped, .. } = data {
                 let elem_geometry = mapped.geometry().to_physical_precise_round(output_scale);
+                let dim_alpha = drag_dim.alpha_for(mapped);
+                let alpha = alpha * dim_alpha;
 
                 let scale = geo.size.to_f64() / original_geo.size.to_f64();
                 // In overview mode, don't pass max_size to avoid pre-clipping.
@@ -5564,8 +5564,8 @@ fn render_new_tree_windows<R>(
                     max_size,
                     Scale::from(output_scale),
                     alpha,
-                    None,
-                    scanout_node,
+                    if dim_alpha < 0.999 { Some(false) } else { None },
+                    if dim_alpha < 0.999 { None } else { scanout_node },
                     &mut |elem| {
                         if let Some(elem) = map_elem(elem) {
                             upper_elements.push(elem)

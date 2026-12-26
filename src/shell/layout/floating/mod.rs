@@ -29,7 +29,7 @@ use smithay::{
 };
 
 use crate::{
-    backend::render::{IndicatorShader, Key, Usage, element::AsGlowRenderer},
+    backend::render::element::AsGlowRenderer,
     shell::{
         CosmicSurface, Direction, ManagedLayer, MoveResult, ResizeMode,
         element::{
@@ -1530,6 +1530,7 @@ impl FloatingLayout {
             || crate::backend::render::animations::spring_minimize::has_active_dock_fx()
             || crate::backend::render::animations::popup_dissolve::has_active_popup_anim()
             || crate::backend::render::animations::blur_open::has_active_close_anim()
+            || crate::backend::render::animations::drag_dim::has_active_dim_anim()
     }
 
     pub fn update_animation_state(&mut self) {
@@ -1579,6 +1580,7 @@ impl FloatingLayout {
         alpha: f32,
         scanout_node: Option<DrmNode>,
         push: &mut dyn FnMut(CosmicMappedRenderElement<R>),
+        drag_dim: &crate::backend::render::animations::drag_dim::DragDimFrame,
     ) where
         R: AsGlowRenderer,
         R::TextureId: Send + Clone + 'static,
@@ -1603,14 +1605,15 @@ impl FloatingLayout {
                 .unwrap_or_else(|| (self.space.element_geometry(elem).unwrap().as_local(), alpha));
 
             let render_location = geometry.loc - elem.geometry().loc.as_local();
+            let dim_alpha = drag_dim.alpha_for(elem);
             elem.push_popup_render_elements(
                 renderer,
                 render_location
                     .as_logical()
                     .to_physical_precise_round(output_scale),
                 output_scale.into(),
-                alpha,
-                scanout_node,
+                alpha * dim_alpha,
+                if dim_alpha < 0.999 { None } else { scanout_node },
                 push,
             );
         }
@@ -1622,11 +1625,12 @@ impl FloatingLayout {
         renderer: &mut R,
         focused: Option<&CosmicMapped>,
         mut resize_indicator: Option<(ResizeMode, ResizeIndicator)>,
-        indicator_thickness: u8,
+        _indicator_thickness: u8,
         alpha: f32,
-        theme: &cosmic::theme::CosmicTheme,
+        _theme: &cosmic::theme::CosmicTheme,
         scanout_node: Option<DrmNode>,
         push: &mut dyn FnMut(CosmicMappedRenderElement<R>),
+        drag_dim: &crate::backend::render::animations::drag_dim::DragDimFrame,
     ) where
         R: AsGlowRenderer,
         R::TextureId: Send + Clone + 'static,
@@ -1654,6 +1658,8 @@ impl FloatingLayout {
                 .get(elem)
                 .map(|anim| (*anim.previous_geometry(), alpha * anim.alpha()))
                 .unwrap_or_else(|| (self.space.element_geometry(elem).unwrap().as_local(), alpha));
+            let dim_alpha = drag_dim.alpha_for(elem);
+            let alpha = alpha * dim_alpha;
             let render_location = geometry.loc - elem.geometry().loc.as_local();
 
             let maybe_map = if let Some(anim) = self.animations.get(elem) {
@@ -1747,9 +1753,6 @@ impl FloatingLayout {
             };
 
             if focused == Some(elem) && !elem.is_maximized(false) && focus_alpha > 0.005 {
-                let active_window_hint = crate::theme::active_window_hint(theme);
-                let radius = elem.corner_radius(geometry.size.as_logical(), indicator_thickness);
-
                 if let Some((mode, resize)) = resize_indicator.as_mut() {
                     let mut resize_geometry = geometry;
                     resize_geometry.loc -= (18, 18).into();
@@ -1770,23 +1773,6 @@ impl FloatingLayout {
                     );
                 }
 
-                if indicator_thickness > 0 {
-                    let element = IndicatorShader::focus_element(
-                        renderer,
-                        Key::Window(Usage::FocusIndicator, elem.key()),
-                        geometry,
-                        indicator_thickness,
-                        radius,
-                        focus_alpha,
-                        output_scale,
-                        [
-                            active_window_hint.red,
-                            active_window_hint.green,
-                            active_window_hint.blue,
-                        ],
-                    );
-                    push(element.into());
-                }
             }
 
             let min_unmin_info = self.animations.get(elem).and_then(|anim| match anim {
@@ -1957,8 +1943,8 @@ impl FloatingLayout {
                 None,
                 output_scale.into(),
                 alpha,
-                None,
-                scanout_node,
+                if dim_alpha < 0.999 { Some(false) } else { None },
+                if dim_alpha < 0.999 { None } else { scanout_node },
                 &mut |elem| push(map_anim(elem)),
                 &mut |elem| lower_elements.push(map_anim(elem)),
             );
