@@ -450,6 +450,7 @@ pub fn init_shaders(renderer: &mut GlesRenderer) -> Result<(), GlesError> {
         ],
     )?;
     let blur_shaders = BlurShaders::compile(renderer)?;
+    let window_blur_shaders = animations::blur_open::WindowBlurShaders::compile(renderer)?;
 
     let egl_context = renderer.egl_context();
     egl_context
@@ -468,6 +469,7 @@ pub fn init_shaders(renderer: &mut GlesRenderer) -> Result<(), GlesError> {
         .user_data()
         .insert_if_missing(|| ShadowShader(shadow_shader));
     egl_context.user_data().insert_if_missing(|| blur_shaders);
+    egl_context.user_data().insert_if_missing(|| window_blur_shaders);
 
     Ok(())
 }

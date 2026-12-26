@@ -89,6 +89,10 @@ enum Animation {
         start: Instant,
         geometry: Rectangle<i32, Local>,
     },
+    Open {
+        start: Instant,
+        geometry: Rectangle<i32, Local>,
+    },
 }
 
 impl Animation {
@@ -97,7 +101,7 @@ impl Animation {
             Animation::Tiled { start, .. } => start,
             Animation::Minimize { start, .. } => start,
             Animation::Unminimize { start, .. } => start,
-            Animation::Shake { start, .. } => start,
+            Animation::Shake { start, .. } | Animation::Open { start, .. } => start,
         }
     }
 
@@ -108,6 +112,7 @@ impl Animation {
                 MINIMIZE_ANIMATION_DURATION
             }
             Animation::Shake { .. } => SHAKE_ANIMATION_DURATION,
+            Animation::Open { .. } => crate::backend::render::animations::blur_open::OPEN_ANIM_CONFIG.duration,
         }
     }
 
@@ -129,6 +134,7 @@ impl Animation {
             Animation::Tiled { .. } | Animation::Shake { .. } => 1.0,
             Animation::Minimize { .. } => super::minimize_alpha(self.eased_progress()),
             Animation::Unminimize { .. } => super::unminimize_alpha(self.eased_progress()),
+            Animation::Open { .. } => crate::backend::render::animations::blur_open::eval_open_alpha(self.progress()),
         }
     }
 
@@ -143,7 +149,7 @@ impl Animation {
             Animation::Unminimize {
                 previous_geometry, ..
             } => previous_geometry,
-            Animation::Shake { geometry, .. } => geometry,
+            Animation::Shake { geometry, .. } | Animation::Open { geometry, .. } => geometry,
         }
     }
 
@@ -166,6 +172,7 @@ impl Animation {
                 geometry.loc.x += offset;
                 return geometry;
             }
+            Animation::Open { .. } => return current_geometry,
             Animation::Minimize {
                 target_geometry, ..
             }
@@ -411,7 +418,8 @@ impl FloatingLayout {
                     }
                     Animation::Minimize { .. }
                     | Animation::Tiled { .. }
-                    | Animation::Shake { .. } => {}
+                    | Animation::Shake { .. }
+                    | Animation::Open { .. } => {}
                 }
             } else {
                 self.animations.insert(
@@ -660,6 +668,14 @@ impl FloatingLayout {
                 Animation::Tiled {
                     start: Instant::now(),
                     previous_geometry,
+                },
+            );
+        } else {
+            self.animations.insert(
+                mapped.clone(),
+                Animation::Open {
+                    start: Instant::now(),
+                    geometry: Rectangle::new(position, win_geo.size),
                 },
             );
         }
@@ -1652,7 +1668,21 @@ impl FloatingLayout {
                 None
             };
 
-            if focused == Some(elem) && !elem.is_maximized(false) {
+            let open_anim_progress = self.animations.get(elem).and_then(|anim| {
+                if matches!(anim, Animation::Open { .. }) {
+                    Some(anim.progress())
+                } else {
+                    None
+                }
+            });
+
+            let focus_alpha = if let Some(u) = open_anim_progress {
+                alpha * crate::backend::render::animations::blur_open::eval_focus_indicator_alpha(u)
+            } else {
+                alpha
+            };
+
+            if focused == Some(elem) && !elem.is_maximized(false) && focus_alpha > 0.005 {
                 let active_window_hint = crate::theme::active_window_hint(theme);
                 let radius = elem.corner_radius(geometry.size.as_logical(), indicator_thickness);
 
@@ -1670,7 +1700,7 @@ impl FloatingLayout {
                             .as_logical()
                             .to_physical_precise_round(output_scale),
                         output_scale.into(),
-                        alpha * mode.alpha().unwrap_or(1.0),
+                        focus_alpha * mode.alpha().unwrap_or(1.0),
                         &mut |elem| push(CosmicMappedRenderElement::Window(elem.into())),
                         None,
                     );
@@ -1683,7 +1713,7 @@ impl FloatingLayout {
                         geometry,
                         indicator_thickness,
                         radius,
-                        alpha,
+                        focus_alpha,
                         output_scale,
                         [
                             active_window_hint.red,
@@ -1692,6 +1722,66 @@ impl FloatingLayout {
                         ],
                     );
                     push(element.into());
+                }
+            }
+
+            if let Some(u) = open_anim_progress {
+                use crate::backend::render::animations::blur_open;
+                let blur_norm = blur_open::eval_open_blur_norm(u);
+                let open_scale = blur_open::eval_open_scale(u);
+                let pad = (64.0 * output_scale).round() as i32;
+                let win_phys_geo = geometry.as_logical().to_physical_precise_round(output_scale);
+                let elem_loc_phys = elem
+                    .geometry()
+                    .loc
+                    .to_physical_precise_round(output_scale);
+                let offscreen_loc = Point::from((pad, pad)) - elem_loc_phys;
+
+                let mut off_upper = Vec::new();
+                let mut off_lower = Vec::new();
+                elem.push_render_elements(
+                    renderer,
+                    offscreen_loc,
+                    None,
+                    output_scale.into(),
+                    1.0,
+                    None,
+                    scanout_node,
+                    &mut |e| {
+                        if !smithay::backend::renderer::element::Element::is_framebuffer_effect(&e) {
+                            off_upper.push(e);
+                        }
+                    },
+                    &mut |e| {
+                        if !smithay::backend::renderer::element::Element::is_framebuffer_effect(&e) {
+                            off_lower.push(e);
+                        }
+                    },
+                );
+                if let Some(shadow_element) = elem.shadow_render_element(
+                    renderer,
+                    offscreen_loc,
+                    None,
+                    output_scale.into(),
+                    1.,
+                    1.0,
+                ) {
+                    off_upper.push(shadow_element);
+                }
+                off_upper.extend(off_lower);
+
+                if let Some(blurred) = blur_open::render_blurred_window(
+                    renderer,
+                    &off_upper,
+                    win_phys_geo,
+                    pad,
+                    output_scale,
+                    blur_norm,
+                    alpha,
+                    open_scale,
+                ) {
+                    push(CosmicMappedRenderElement::BlurOpen(blurred));
+                    continue;
                 }
             }
 
